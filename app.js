@@ -348,6 +348,7 @@ function wallX(root, a, my) {
     const p = {};
     if (cover.length && JSON.stringify(cover) !== JSON.stringify(now.cover)) p.cover = cover;
     if (av && av !== now.avatar) p.avatar = av;
+    if (now.name === '@' + a.x && c.user && c.user.name) p.name = c.user.name;
     if (owner() && Object.keys(p).length) store.update(now.id, p).catch(() => {});
     if (owner() && !now.skeb && !c.full) xUser(a.x).then(u => { if (live() && skebIn(u)) renderArtist(cur()); }).catch(() => {});   // 顯示「直接連接」
   };
@@ -468,23 +469,9 @@ const same = p => artists.find(a => p.type === 'x' ? p.handle && (a.x || '').toL
 const fromLink = p => ({ ...blank(), tags: tag && tag !== NONE ? [tag] : [], ...(p.type === 'x' ? { x: p.handle, name: '@' + p.handle } : { fb: p.page, name: fbName(p.page) }) });
 $('paste').onsubmit = async e => {
   e.preventDefault();
-  const btn = e.target.querySelector('button'), parts = $('url').value.split(/(?=https?:\/\/)|\s+/).map(s => s.trim()).filter(Boolean);
+  const parts = $('url').value.split(/(?=https?:\/\/)|\s+/).map(s => s.trim()).filter(Boolean);
   if (!store) return;
-  if (parts.length > 1) {
-    if (!owner()) return say('一次加入多位需要先登入。', true);
-    btn.disabled = true; let ok = 0; const bad = [], had = [];
-    for (const [i, s] of parts.entries()) {
-      say(`加入中 ${i + 1}/${parts.length}`);
-      const p = parse(s);
-      if (p.error || !(p.handle || p.page)) { bad.push(s); continue; }
-      if (same(p)) { had.push(s); continue; }
-      const d = fromLink(p);
-      if (d.x) { try { const c = xOf(d.x); await xMore(c); d.cover = coverOf(c); } catch {} try { const u = await xUser(d.x); if (u) { d.name = u.name || d.name; d.avatar = safe(u.avatar_url) || ''; d.skeb = skebIn(u); } } catch {} }
-      try { await store.add(d); ok++; } catch (err) { btn.disabled = false; return say(fail(err), true); }
-    }
-    btn.disabled = false; $('url').value = bad.join(' ');
-    return say(`加入 ${ok} 位` + (had.length ? `，${had.length} 位已在名單` : '') + (bad.length ? `，${bad.length} 個連結讀不懂（留在上面）` : ''), bad.length > 0);
-  }
+  if (parts.length > 1) { $('url').value = ''; return openBulk(parts.join('\n')); }
   const p = parse(parts[0]);
   if (p.error) return say(p.error, true);
   if (!(p.handle || p.page)) return say('從這則貼文看不出是誰，請改貼繪師的個人頁或專頁連結。', true);
@@ -502,6 +489,75 @@ async function saveTemp(e) {
   try { const id = await store.add({ ...d, at: Date.now() }); location.hash = '#/a/' + id; if (d.fb) say('已加入。可以按「編輯」改成繪師的名字。'); }
   catch (err) { e.target.disabled = false; alertMsg(fail(err)); }
 }
+
+/* ---------- 一次匯入：一行一位繪師 ---------- */
+let bulkRun = null;   // 匯入進行中才有值
+function readLine(line) {
+  const d = { x: '', fb: '', skeb: '' }, words = [];
+  let skipped = 0, why = '';
+  for (const t of line.split(/[\s,，、]+|(?=https?:\/\/)/).filter(Boolean)) {
+    if (/skeb\.jp\//i.test(t)) { const n = parseSkeb(t); if (n) d.skeb ||= n; else skipped++; continue; }
+    const p = parse(t);
+    if (p.handle) d.x ||= p.handle;
+    else if (p.page) d.fb ||= p.page;
+    else if (/^@|[/.]\w/.test(t)) { skipped++; why = p.error || '從這個連結看不出是誰，請改貼個人頁或專頁連結。'; }
+    else words.push(t);
+  }
+  if (!d.x && !d.fb) return { error: why || (d.skeb ? '只有 Skeb 連結，請在同一行加上 X 或 Facebook 連結。' : '沒有連結。') };
+  return { ...d, name: words.join(' ').slice(0, 80), skipped };
+}
+function openBulk(text = '') {
+  $('bulkText').value = text; $('bulkMsg').textContent = ''; $('bulkBad').replaceChildren();
+  $('bulkTag').textContent = tag && tag !== NONE ? `這批繪師會放進「${tag}」分區。` : '';
+  bulkCount(); if (!$('bulk').open) $('bulk').showModal(); $('bulkText').focus();
+}
+const bulkLines = () => $('bulkText').value.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+const bulkCount = () => { const n = bulkLines().length; $('bulkGo').textContent = n ? `匯入 ${n} 位` : '匯入'; $('bulkGo').disabled = !n; };
+$('bulkText').oninput = bulkCount;
+$('bulkOpen').onclick = () => openBulk();
+$('bulkStop').onclick = () => { if (bulkRun) { bulkRun.stop = true; $('bulkStop').disabled = true; } else $('bulk').close(); };
+$('bulk').addEventListener('cancel', e => { if (bulkRun) e.preventDefault(); });
+// 在上面的單行欄位貼上多行時，自動改用一次匯入
+$('url').addEventListener('paste', e => {
+  const t = (e.clipboardData.getData('text') || '').trim();
+  if (/\S\s*\n\s*\S/.test(t)) { e.preventDefault(); openBulk(t); }
+});
+$('bulkForm').onsubmit = async e => {
+  e.preventDefault(); if (bulkRun) return;
+  const run = bulkRun = { stop: false }, base = Date.now(), jobs = [], bad = [], seen = [];
+  let had = 0, skipped = 0, ok = 0, thin = 0, done = 0, broke = '';
+  bulkLines().forEach((line, i) => {
+    const d = readLine(line);
+    if (d.error) return bad.push([line, d.error]);
+    const dup = list => list.some(a => d.x && (a.x || '').toLowerCase() === d.x.toLowerCase() || d.fb && (a.fb || '').toLowerCase() === d.fb.toLowerCase());
+    if (dup(artists) || dup(seen)) { had++; return; }
+    seen.push(d); skipped += d.skipped; jobs.push({ line, d, at: base - i });   // 照貼上的順序由上往下排
+  });
+  $('bulkText').disabled = $('bulkGo').disabled = true; $('bulkStop').textContent = '停止'; $('bulkBad').replaceChildren();
+  const queue = [...jobs], left = [], step = () => { $('bulkMsg').textContent = `匯入中 ${done}/${jobs.length}`; };
+  step();
+  const work = async () => {
+    for (let job; (job = queue.shift());) {
+      if (run.stop) { left.push(job); continue; }
+      const { d } = job, a = { ...blank(), at: job.at, tags: tag && tag !== NONE ? [tag] : [], x: d.x, fb: d.fb, skeb: d.skeb, name: d.name || (d.x ? '@' + d.x : fbName(d.fb)) };
+      if (d.x) {
+        const [u] = await Promise.all([xUser(d.x).catch(() => null), xOf(d.x).started ? null : xMore(xOf(d.x)).catch(() => null)]);
+        a.cover = coverOf(xOf(d.x));
+        if (u) { a.name = d.name || u.name || a.name; a.avatar = safe(u.avatar_url) || ''; a.skeb ||= skebIn(u); } else thin++;
+      }
+      try { await store.add(a); ok++; } catch (err) { run.stop = true; broke = fail(err); left.push(job); continue; }
+      done++; step();
+    }
+  };
+  await Promise.all([work(), work(), work()]);
+  bulkRun = null;
+  left.sort((a, b) => b.at - a.at);
+  $('bulkText').disabled = $('bulkStop').disabled = false; $('bulkStop').textContent = '關閉';
+  $('bulkText').value = [...bad.map(b => b[0]), ...left.map(l => l.line)].join('\n'); bulkCount();
+  $('bulkMsg').textContent = [`已匯入 ${ok} 位。`, had && `${had} 位已經在名單裡，沒有重複加入。`, thin && `${thin} 位暫時讀不到 X 資料，之後打開繪師頁會自動補上。`,
+    skipped && `略過 ${skipped} 個不支援的連結。`, left.length && `${left.length} 位還沒匯入，留在上面。`, bad.length && `${bad.length} 行讀不懂，留在上面：`].filter(Boolean).join('');
+  $('bulkBad').replaceChildren(...(broke ? [h('li', {}, broke)] : []), ...bad.map(([l, w]) => h('li', {}, h('b', {}, l), ' ' + w)));
+};
 
 /* ---------- 編輯 ---------- */
 let editing = null;

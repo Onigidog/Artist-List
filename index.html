@@ -17,6 +17,7 @@
       <input id="url" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url" placeholder="https://x.com/…">
       <button class="solid">載入</button>
     </div>
+    <button type="button" id="bulkOpen">一次匯入繪師</button>
     <p id="pasteMsg" role="status"></p>
   </form>
   <div class="filter">
@@ -35,6 +36,19 @@
   <button class="arr next" data-act="next" aria-label="下一張">›</button>
   <div class="cap"><p id="boxText"></p><div class="acts">
     <button id="boxPick">收進精選</button><a id="boxSrc" target="_blank" rel="noopener noreferrer">看原文</a></div></div>
+</dialog>
+
+<dialog id="bulk" aria-labelledby="bulkT">
+  <form id="bulkForm">
+    <h2 id="bulkT">一次匯入繪師</h2>
+    <label for="bulkText">貼上連結，一行一位繪師</label>
+    <textarea id="bulkText" rows="10" autocapitalize="off" spellcheck="false" placeholder="https://x.com/繪師A&#10;https://x.com/繪師B https://skeb.jp/@繪師B&#10;https://www.facebook.com/繪師C"></textarea>
+    <p class="hint">同一位繪師有好幾個連結時，放在同一行，用空格隔開。</p>
+    <p class="hint" id="bulkTag"></p>
+    <p id="bulkMsg" role="status"></p>
+    <ul id="bulkBad"></ul>
+    <div class="acts"><span></span><button type="button" id="bulkStop">關閉</button><button class="solid" id="bulkGo">匯入</button></div>
+  </form>
 </dialog>
 
 <dialog id="edit" aria-labelledby="editT">
