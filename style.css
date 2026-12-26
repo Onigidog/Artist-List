@@ -24,6 +24,9 @@ aside label{display:block;font-weight:700;font-size:14px;margin-bottom:6px}
 .all span{font-weight:400;color:var(--mute);font-variant-numeric:tabular-nums}
 .skh{flex:none;width:60px;margin-left:8px;text-align:center;font-weight:700;font-size:14px;line-height:25.6px}
 #names{flex:1;overflow:auto;margin:-16px -20px 0;padding:4px 20px;scrollbar-width:thin}
+#heal{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;color:var(--mute);margin-top:-8px}
+#heal:empty{display:none}
+#heal button{min-height:32px;padding:2px 10px;color:var(--ink)}
 .item{display:flex;margin:0 -8px}
 .item a{text-decoration:none}
 .nm{flex:1;display:flex;align-items:center;gap:10px;padding:6px 8px}

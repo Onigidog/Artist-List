@@ -1,6 +1,8 @@
 (() => {
 'use strict';
 const API = 'https://api.fxtwitter.com';   // FxTwitter：讀取 X 公開圖片的第三方公開服務
+const API2 = 'https://api.vxtwitter.com';  // vxTwitter：FxTwitter 查不到帳號時的備用服務
+const wait = ms => new Promise(f => setTimeout(f, ms));
 const $ = id => document.getElementById(id);
 const h = (tag, props = {}, ...kids) => {
   const el = document.createElement(tag);
@@ -81,23 +83,67 @@ function mediaOf(s) {
 const xCache = new Map();
 const xOf = handle => {
   const k = handle.toLowerCase();
-  if (!xCache.has(k)) xCache.set(k, { handle, items: [], seen: new Set(), cursor: null, done: false, started: false, user: null });
+  if (!xCache.has(k)) xCache.set(k, { handle, items: [], seen: new Set(), cursor: null, done: false, started: false, user: null, full: null, id: '', partial: false });
   return xCache.get(k);
 };
+// 備用服務：回傳帳號資料。編號超過 JS 整數精度，所以直接從原文取字串
+async function vxUser(handle, tweets) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 25000);
+  try {
+    const res = await fetch(`${API2}/${encodeURIComponent(handle)}${tweets ? '?with_tweets=true' : ''}`, { signal: ctl.signal });
+    const text = await res.text(); let j = {}; try { j = JSON.parse(text); } catch {}
+    if (!res.ok || !j.screen_name) throw Object.assign(new Error(j.error || 'HTTP ' + res.status), { code: res.status, vx: true });
+    return { id: (text.match(/(?<!\\)"id":\s*"?(\d+)/) || [])[1] || '', name: j.name, screen_name: j.screen_name, description: j.description || '', avatar_url: j.profile_image_url || '', protected: !!j.protected, tweets: j.latest_tweets || [] };
+  } finally { clearTimeout(t); }
+}
+const setUser = (c, u) => { c.user = c.full = u; if (u.id) c.id = String(u.id); return u; };
+// FxTwitter 常把存在的帳號回報成 404，所以兩邊都說沒有才算真的找不到
+async function xUser(handle) {
+  const c = xOf(handle);
+  if (c.full) return c.full;
+  if (!c.asking) c.asking = (async () => {
+    try { const u = (await api('/2/profile/' + encodeURIComponent(c.handle))).user; if (u) return setUser(c, u); } catch {}
+    return setUser(c, await vxUser(c.handle));
+  })().finally(() => { c.asking = null; });
+  return c.asking;
+}
 async function xMore(c) {
-  const j = await api(`/2/profile/${encodeURIComponent(c.handle)}/media?count=40` + (c.cursor ? '&cursor=' + encodeURIComponent(c.cursor) : ''));
+  const page = key => api(`/2/profile/${encodeURIComponent(key)}/media?count=40` + (c.cursor ? '&cursor=' + encodeURIComponent(c.cursor) : ''));
+  const byId = async () => { try { return await page('id:' + c.id); } catch { await wait(1500); return page('id:' + c.id); } };
+  let j;
+  try { j = c.id ? await byId() : await page(c.handle); }
+  catch (e) {
+    if (c.started) throw e;
+    if (!c.id) {
+      const u = await xUser(c.handle).catch(x => { throw Object.assign(x, { gone: x.vx && x.code === 404 && e.code === 404 }); });
+      if (u.protected) throw Object.assign(new Error('protected'), { locked: true });
+      if (c.id) j = await byId().catch(() => null);
+    }
+    if (!j) return vxLatest(c);
+  }
   let added = 0;
   for (const s of j.results || []) {
     if (!s || s.type !== 'status' || c.seen.has(s.id)) continue;
     c.seen.add(s.id); added++;
     c.items.push(...mediaOf(s));
-    if (!c.user && s.author && (s.author.screen_name || '').toLowerCase() === c.handle.toLowerCase()) c.user = s.author;
+    const a = s.author;
+    if (a && (a.screen_name || '').toLowerCase() === c.handle.toLowerCase()) { c.user ||= a; c.id ||= String(a.id || ''); }
   }
   const next = j.cursor && j.cursor.bottom;
   c.done = !next || next === c.cursor || !added;
   c.cursor = next || null; c.started = true;
 }
-const xUser = async handle => { const c = xOf(handle); if (!c.full) { c.full = (await api('/2/profile/' + encodeURIComponent(handle))).user || null; c.user = c.full || c.user; } return c.full; };
+// 最後手段：備用服務只給得出最近幾則貼文的圖片
+async function vxLatest(c) {
+  const u = await vxUser(c.handle, true);
+  if (!c.full) setUser(c, u);
+  if (u.protected) throw Object.assign(new Error('protected'), { locked: true });
+  const items = u.tweets.filter(t => !t.retweetURL && (t.user_screen_name || '').toLowerCase() === u.screen_name.toLowerCase()).flatMap(t => (t.media_extended || []).map(m => ({
+    post: (t.tweetURL || '').replace('twitter.com', 'x.com'), text: t.text || '', time: t.date_epoch, veil: !!t.possibly_sensitive, nsfw: !!t.possibly_sensitive,
+    src: m.type === 'image' ? m.url : m.thumbnail_url, w: (m.size || {}).width || 0, h: (m.size || {}).height || 0, video: m.type !== 'image' }))).filter(x => safe(x.src));
+  if (!items.length) throw new Error('empty');
+  c.items = items; c.partial = c.done = c.started = true;
+}
 const coverOf = c => c.items.filter(i => !i.nsfw && !i.video).slice(0, 4).map(i => i.src);
 
 /* ---------- 資料儲存 ---------- */
@@ -331,13 +377,14 @@ function tile(it, open, extra) {
 }
 
 function wallX(root, a, my) {
-  const c = xOf(a.x), grid = h('div', { className: 'wall' }), foot = h('div');
+  const c = xOf(a.x); if (a.xid) c.id ||= a.xid;
+  const grid = h('div', { className: 'wall' }), foot = h('div');
   root.replaceChildren(grid, foot);
   let n = 0;
   const live = () => my === token;
   const draw = () => {
     grid.append(...c.items.slice(n).map(it => tile(it, x => openBox(c.items.filter(i => !i.video && !i.veil), x)))); n = c.items.length;
-    foot.replaceChildren(c.done ? (n ? '' : h('p', { className: 'state' }, '這個帳號沒有公開的圖片。')) : h('div', { className: 'more' }, h('button', { onclick: more }, '載入更多')));
+    foot.replaceChildren(c.partial ? h('div', { className: 'state' }, h('p', {}, '目前只讀得到最近幾則貼文的圖片。'), h('div', { className: 'acts' }, h('button', { onclick: () => { Object.assign(c, { items: [], seen: new Set(), cursor: null, done: false, started: false, partial: false }); n = 0; grid.replaceChildren(); more(); } }, '重新讀取完整圖片'))) : c.done ? (n ? '' : h('p', { className: 'state' }, '這個帳號沒有公開的圖片。')) : h('div', { className: 'more' }, h('button', { onclick: more }, '載入更多')));
     keep();
   };
   // 擁有者瀏覽時，順便更新名單上的縮圖與頭像
@@ -348,6 +395,7 @@ function wallX(root, a, my) {
     const p = {};
     if (cover.length && JSON.stringify(cover) !== JSON.stringify(now.cover)) p.cover = cover;
     if (av && av !== now.avatar) p.avatar = av;
+    if (c.id && c.id !== now.xid) p.xid = c.id;
     if (now.name === '@' + a.x && c.user && c.user.name) p.name = c.user.name;
     if (owner() && Object.keys(p).length) store.update(now.id, p).catch(() => {});
     if (owner() && !now.skeb && !c.full) xUser(a.x).then(u => { if (live() && skebIn(u)) renderArtist(cur()); }).catch(() => {});   // 顯示「直接連接」
@@ -358,7 +406,7 @@ function wallX(root, a, my) {
     catch (e) {
       if (!live()) return;
       foot.replaceChildren(h('div', { className: 'state' },
-        h('p', {}, e.code === 404 ? '找不到圖片。帳號可能不存在、不公開，或讀取服務暫時查不到，可以稍後再試。' : '圖片讀取服務暫時沒有回應，稍後再試一次。'),
+        h('p', {}, e.locked ? '這是不公開的帳號，讀不到圖片。' : e.gone ? `X 上找不到 @${a.x}，可能改名、停用或打錯字。` : '圖片讀取服務現在不穩定，不是帳號的問題。請過一下再試。'),
         h('div', { className: 'acts' }, h('button', { className: 'solid', onclick: more }, '重試'),
           h('button', { onclick: () => foot.replaceChildren(h('iframe', { className: 'fb', title: 'X 官方時間軸', width: 500, height: 900, src: 'https://syndication.twitter.com/srv/timeline-profile/screen-name/' + encodeURIComponent(a.x) }), h('p', { className: 'hint' }, 'X 的官方嵌入通常要先在這個瀏覽器登入 X 才看得到內容。')) }, '改用 X 官方嵌入'),
           h('a', { href: `https://x.com/${a.x}/media`, target: '_blank', rel: 'noopener noreferrer' }, '到 X 看圖片'))));
@@ -541,23 +589,56 @@ $('bulkForm').onsubmit = async e => {
       if (run.stop) { left.push(job); continue; }
       const { d } = job, a = { ...blank(), at: job.at, tags: tag && tag !== NONE ? [tag] : [], x: d.x, fb: d.fb, skeb: d.skeb, name: d.name || (d.x ? '@' + d.x : fbName(d.fb)) };
       if (d.x) {
-        const [u] = await Promise.all([xUser(d.x).catch(() => null), xOf(d.x).started ? null : xMore(xOf(d.x)).catch(() => null)]);
-        a.cover = coverOf(xOf(d.x));
-        if (u) { a.name = d.name || u.name || a.name; a.avatar = safe(u.avatar_url) || ''; a.skeb ||= skebIn(u); } else thin++;
+        const c = xOf(d.x), u = await xUser(d.x).catch(() => null);
+        if (u && !u.protected && !c.started) await xMore(c).catch(() => {});
+        a.cover = coverOf(c);
+        if (u) { a.name = d.name || u.name || a.name; a.avatar = safe(u.avatar_url) || ''; a.xid = c.id; a.skeb ||= skebIn(u); } else thin++;
       }
       try { await store.add(a); ok++; } catch (err) { run.stop = true; broke = fail(err); left.push(job); continue; }
       done++; step();
     }
   };
-  await Promise.all([work(), work(), work()]);
-  bulkRun = null;
+  await Promise.all([work(), work()]);
+  bulkRun = null; healed = new Set(); heal();
   left.sort((a, b) => b.at - a.at);
   $('bulkText').disabled = $('bulkStop').disabled = false; $('bulkStop').textContent = '關閉';
   $('bulkText').value = [...bad.map(b => b[0]), ...left.map(l => l.line)].join('\n'); bulkCount();
-  $('bulkMsg').textContent = [`已匯入 ${ok} 位。`, had && `${had} 位已經在名單裡，沒有重複加入。`, thin && `${thin} 位暫時讀不到 X 資料，之後打開繪師頁會自動補上。`,
+  $('bulkMsg').textContent = [`已匯入 ${ok} 位。`, had && `${had} 位已經在名單裡，沒有重複加入。`, thin && `${thin} 位暫時讀不到 X 資料，關閉後會自動再補讀。`,
     skipped && `略過 ${skipped} 個不支援的連結。`, left.length && `${left.length} 位還沒匯入，留在上面。`, bad.length && `${bad.length} 行讀不懂，留在上面：`].filter(Boolean).join('');
   $('bulkBad').replaceChildren(...(broke ? [h('li', {}, broke)] : []), ...bad.map(([l, w]) => h('li', {}, h('b', {}, l), ' ' + w)));
 };
+
+/* ---------- 自動補讀名單裡缺的名字、頭像、縮圖 ---------- */
+let healed = new Set(), healing = false;
+const lacks = a => a.x && (a.name === '@' + a.x || !a.avatar || !(a.cover || []).length && !a.nopic);
+async function heal() {
+  if (healing || bulkRun || !owner()) return;
+  healing = true; const who = user, live = () => user === who && !bulkRun;
+  const todo = () => artists.filter(a => lacks(a) && !healed.has(a.id));
+  const total = todo().length; let n = 0, a;
+  while (live() && (a = todo()[0])) {
+    healed.add(a.id); healSay(`補讀繪師資料 ${++n}/${Math.max(total, n)}`);
+    const c = xOf(a.x), p = {}; if (a.xid) c.id ||= a.xid;
+    const u = await xUser(a.x).catch(() => null);
+    if (u && !u.protected && !c.started) await xMore(c).catch(() => {});
+    const now = artists.find(x => x.id === a.id);
+    if (!live()) break;
+    if (!now || now.x !== a.x) continue;
+    if (u) { if (now.name === '@' + now.x && u.name) p.name = u.name; if (safe(u.avatar_url) && u.avatar_url !== now.avatar) p.avatar = u.avatar_url; if (!now.skeb && !now.avatar && skebIn(u)) p.skeb = skebIn(u); }
+    if (c.id && c.id !== now.xid) p.xid = c.id;
+    const cover = coverOf(c); if (cover.length && !(now.cover || []).length) p.cover = cover;
+    if (!cover.length && (c.started && !c.partial || u && u.protected)) p.nopic = true;   // 真的沒有可用的圖，不用每次重讀
+    if (Object.keys(p).length) await store.update(now.id, p).catch(() => {});
+    if (todo().length) await wait(400);
+  }
+  healing = false;
+  if (!live()) return user !== who && loaded ? heal() : undefined;
+  const left = artists.filter(lacks).length;
+  healSay(left ? `${left} 位還讀不到資料` : '', left);
+}
+function healSay(t, retry) {
+  $('heal').replaceChildren(...(t ? [h('span', {}, t)] : []), ...(retry ? [h('button', { type: 'button', onclick: () => { healed = new Set(); heal(); } }, '再試一次')] : []));
+}
 
 /* ---------- 編輯 ---------- */
 let editing = null;
@@ -572,7 +653,7 @@ $('editForm').onsubmit = async e => {
   if (f.x.value.trim()) { const r = parse(f.x.value); if (r.type !== 'x' || !r.handle) return $('editMsg').textContent = 'X 連結：' + (r.error || '請貼繪師的 X 個人頁連結。'); p.x = r.handle; }
   if (f.fb.value.trim()) { const r = parse(f.fb.value); if (r.type !== 'fb' || !r.page) return $('editMsg').textContent = 'Facebook 連結：' + (r.error || '請貼繪師的專頁連結。'); p.fb = r.page; }
   if (f.skeb.value.trim()) { p.skeb = parseSkeb(f.skeb.value); if (!p.skeb) return $('editMsg').textContent = 'Skeb 連結：請貼個人頁連結，例如 https://skeb.jp/@帳號'; }
-  if (p.x.toLowerCase() !== (editing.x || '').toLowerCase()) p.cover = [], p.avatar = '';
+  if (p.x.toLowerCase() !== (editing.x || '').toLowerCase()) p.cover = [], p.avatar = '', p.xid = '';
   try { await store.update(editing.id, p); $('edit').close(); } catch (err) { $('editMsg').textContent = fail(err); }
 };
 $('del').onclick = async () => {
@@ -588,10 +669,10 @@ window.addEventListener('hashchange', () => { $('main').replaceChildren(); wallK
   const cfg = window.FIREBASE_CONFIG || {};
   try { store = cfg.apiKey ? await fireStore(cfg) : localStore(); }
   catch (e) { loadErr = '連不上 Firebase，請檢查網路後重新整理。'; return render(); }
-  store.start(l => { artists = l; loaded = true; loadErr = ''; render(); }, u => {
+  store.start(l => { const first = !loaded; artists = l; loaded = true; loadErr = ''; render(); if (first) heal(); }, u => {
     // 換帳號或登出時，先清掉上一個人的畫面和資料
     user = u; authReady = true; artists = []; tagList = []; tagErr = false; temp = null; tag = q = ''; $('q').value = $('url').value = ''; say('');
-    loaded = false; loadErr = ''; editing = null; for (const d of document.querySelectorAll('dialog[open]')) d.close();
+    loaded = false; loadErr = ''; editing = null; healed = new Set(); healSay(''); for (const d of document.querySelectorAll('dialog[open]')) d.close();
     $('main').replaceChildren(); wallKey = ''; token++; render();
   },
     e => { loadErr = '讀不到名單：請確認 Firestore 已建立，且 firestore.rules 已發布。'; render(); },
